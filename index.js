@@ -418,7 +418,11 @@ module.exports =   function (app) {
 			//filter options which can cause issues with Device::Connect() 
 			//turning off Discovery
 			//try {await adapter.startDiscovery()}
+
 			try{ 
+				const discoTimeout = setTimeout(() => {
+  					throw new Error("BT scanner timeout. If SK > 2.31, turn off BLE Manager (Settings->Server Settings->useBLEManager) and restart server. Otherwise, check that the Bluetooth adapter is powered on and not blocked by another process.	");
+				}, 30000);
 				if (transport) {
 					plugin.debug(`Setting Bluetooth transport option to ${transport}. DuplicateData to ${duplicateData}`)
 					await adapter.helper.callMethod('SetDiscoveryFilter', {
@@ -427,6 +431,7 @@ module.exports =   function (app) {
 					  })
 					}
 				await adapter.helper.callMethod('StartDiscovery') 
+				clearTimeout(discoTimeout)
 			} 
 			catch (error){	
 				plugin.debug(error)

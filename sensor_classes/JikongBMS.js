@@ -69,7 +69,11 @@ class JikongBMS extends BTSensor {
   }
   static ImageFile = "JikongBMS.jpg";
   connections = 0;
-  pollFreq = 30;
+
+  constructor(device, config = {}, gattConfig = {}) {
+    super(device, config, gattConfig);
+    this.pollFreq ??= 30;
+  }
 
   jikongCommand(command) {
     var result = [
@@ -113,6 +117,9 @@ class JikongBMS extends BTSensor {
   
   async initSchema() {
     super.initSchema();
+    this.getGATTParams().pollFreq.default = this.pollFreq??120;
+    this.getGATTParams().pollFreq.minimum=10;
+    this.getGATTParams().pollFreq.maximum=1200;
     this.addDefaultParam("batteryID");
     this.addParameter("offset", {
       description: "Data offset",

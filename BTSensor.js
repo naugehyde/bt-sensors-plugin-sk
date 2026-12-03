@@ -15,7 +15,8 @@ const OutOfRangeDevice = require("./OutOfRangeDevice.js")
 
 const BTCompanies = require('./bt_co.json');
 
-const connectQueue = new AutoQueue()
+// `let`: replaced after a D-Bus reconnect, see resetConnectQueue().
+let connectQueue = new AutoQueue()
 
 /**
  * @global A map of company names keyed by their Bluetooth ID
@@ -73,6 +74,16 @@ function signalQualityPercentQuad(rssi, perfect_rssi=-20, worst_rssi=-85) {
  */
 
 class BTSensor extends EventEmitter {
+
+    /**
+     // A connect in flight when the bus died never settles and would block the old queue forever.
+     * Replace the shared connect queue. The plugin calls this after a D-Bus
+     * reconnect so sensors created on the new bus are not queued behind a
+     * connect that was in flight on the old one and can never complete.
+     */
+    static resetConnectQueue(){
+        connectQueue = new AutoQueue()
+    }
  
     static DEFAULTS = require('./plugin_defaults.json');
     static DistanceManagerSingleton= new DistanceManager({DISTANCE_FIND_LAST_FEW_SAMPLE_TIME_FRAME_MILLIS:60000}) 
@@ -585,13 +596,13 @@ class BTSensor extends EventEmitter {
     isConnected(){
         return this?._connected??false
     }
-    async connectDevice( isReconnecting, retries=5, retryInterval=3){
+    async connectDevice( isReconnecting, retries=5, retryInterval=3, autoReconnect=false){
         let lastError;
         for (let attempts = 0; attempts<retries; attempts++) {
             try
             {
                 this.debug( `Trying to connect (attempt # ${attempts +1}) to Bluetooth device.` );
-                await this.deviceConnect(isReconnecting);
+                await this.deviceConnect(isReconnecting, autoReconnect);
                 return this.device
             }
 
@@ -627,16 +638,17 @@ class BTSensor extends EventEmitter {
                     this.setConnected(true)
                 })    
             }
-            const connectTimeoutID = setTimeout(
-                ()=>{
+            // Must reject: a throw inside the timer is an uncaught exception and the queue never moves on.
+            let connectTimeoutID
+            const connectTimeout = new Promise((_, reject) => {
+                connectTimeoutID = setTimeout(() => {
                     const e = `Connect timed out. Unable to connect after ${timeout}ms.`
                     this.setError(e)
-                    throw new Error(e)
-                }
-                ,timeout
-            ) 
+                    reject(new Error(e))
+                }, timeout)
+            })
             try {
-                await this.device.helper.callMethod('Connect')
+                await Promise.race([this.device.helper.callMethod('Connect'), connectTimeout])
                 await new Promise(resolve => setTimeout(resolve, 2000));
             } catch (e) {
                 this.debug(e)
@@ -1161,12 +1173,27 @@ class BTSensor extends EventEmitter {
             const pathMeta=this.getPath(tag)
             const path = config.paths[tag]
             if (!(path===undefined)) {
-                const preparedPath  =
-                this._app.handleMessage(id, 
-                {
-                updates: 
-                    [{ meta: [{path:  this.preparePath(path), value: { units: pathMeta?.unit, zones:pathMeta?.zones, renderer:pathMeta?.renderer } }]}] 
-                })
+                const preparedPath = this.preparePath(path)
+                const metaValue = { units: pathMeta?.unit, zones:pathMeta?.zones, renderer:pathMeta?.renderer }
+                // setDefaultMetadata (server plugin API) only persists fields
+                // the user hasn't already set in baseDeltas.json, and is
+                // idempotent across restarts -- unlike a raw handleMessage meta
+                // delta, which unconditionally overwrites whatever's already
+                // there. That used to mean any zones/units a user configured
+                // through the server's own meta editor (or an API PUT to
+                // vessels/self/<path>/meta) got wiped out again on every single
+                // plugin activation, i.e. every server restart, not just a
+                // fresh install. Falls back to the old behaviour on servers too
+                // old to have the method.
+                if (typeof this._app.setDefaultMetadata === 'function') {
+                    this._app.setDefaultMetadata(preparedPath, metaValue)
+                } else {
+                    this._app.handleMessage(id,
+                    {
+                    updates:
+                        [{ meta: [{path: preparedPath, value: metaValue }]}]
+                    })
+                }
             }
         })
 	}
@@ -1324,10 +1351,9 @@ class BTSensor extends EventEmitter {
 
   emitNotification(path, state, message, method = ["visual", "sound"]){
     if (!this._app) return
-    const msg = this.preparePath(message)
     const value = state == null
         ? null
-        : { state, method, msg }
+        : { state, method, message: this.preparePath(message) }
     this._app.handleMessage('bt-sensors-plugin-sk', {
         updates: [{
             $source: this.getName(),

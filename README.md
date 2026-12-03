@@ -2,6 +2,19 @@
 
 ## WHAT'S NEW  
 
+# Version 1.4.0
+
+This is a rollup release of the many changes since 1.3.7 
+
+Thanks to the many contributors and testers.
+
+- **New sensor support**: ATCBTHome (BTHome), Ultramax, and U-Frigo/Alpicool.
+- Bluetooth reliability: reconnect WT901BLE after link drops; recover the plugin after D-Bus disconnects; improve connection timeouts and shutdown behavior.
+- **Victron updates**: publish battery/load power and read model IDs from the correct record.
+- **JBDBMS fixes**: correct temperature registration, avoid publishing undeclared sensors, and add captured-frame regression tests.
+- **Signal K behavior**: preserve user-set metadata across restarts and use the standard notification message field.
+- **JikongBMS**: configured pollFreq now takes precedence over the 30-second default.
+
 # Version 1.3.8.beta11
 - Add runtime variables to BTSensor notifications.
 - Normalize Aranet batteryStrength tags.

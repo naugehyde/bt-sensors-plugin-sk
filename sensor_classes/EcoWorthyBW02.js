@@ -1,6 +1,56 @@
 const BTSensor = require("../BTSensor.js");
 let FakeDevice,FakeGATTService,FakeGATTCharacteristic;
 
+const PREFIX_LEN = 6;
+const COMMAND_MAIN = 0xa1;
+const COMMAND_CELLS = 0xa2;
+const MAIN_FRAME_LENGTH = 82;
+const CELLS_FRAME_LENGTH = 100;
+const INIT_COMMANDS = [
+  Buffer.from("ff0802000b01006401ffffffffffffff002d", "hex"),
+  Buffer.from("ff0802000b01001401ffffffffffffff65ef", "hex")
+];
+
+function crc16Modbus(data) {
+  let crc = 0xffff;
+  for (const byte of data) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit++) {
+      crc = crc & 1 ? (crc >>> 1) ^ 0xa001 : crc >>> 1;
+    }
+  }
+  return crc & 0xffff;
+}
+
+function parseFrame(data) {
+  const frame = Buffer.from(data);
+
+  const command = frame[PREFIX_LEN];
+  const expectedLength = command === COMMAND_MAIN
+    ? MAIN_FRAME_LENGTH
+    : command === COMMAND_CELLS
+      ? CELLS_FRAME_LENGTH
+      : 0;
+  if (expectedLength !== 0 && frame.length === expectedLength) {
+    const receivedCrc = frame.readUInt16LE(frame.length - 2);
+    if (crc16Modbus(frame.subarray(0, -2)) === receivedCrc) {
+      return {
+        command,
+        data: Buffer.concat([Buffer.alloc(2), frame]),
+        version: 2
+      };
+    }
+  }
+
+  if (frame[0] === COMMAND_MAIN && frame.length >= 54) {
+    return { command: COMMAND_MAIN, data: frame, version: 1 };
+  }
+  if (frame[0] === COMMAND_CELLS && frame.length >= 82) {
+    return { command: COMMAND_CELLS, data: frame, version: 1 };
+  }
+  return null;
+}
+
 // Dynamically import FakeBTDevice.js for node<= 20 
 import('../development/FakeBTDevice.js')    
   .then(module => {
@@ -43,10 +93,11 @@ function waitForVariable(obj, variableName, interval = 100) {
 }
 
 class EcoWorthyBW02 extends BTSensor {
-      static Domain = BTSensor.SensorDomains.electrical
+  static Domain = BTSensor.SensorDomains.electrical;
 
-  static TX_RX_SERVICE = "0000fff0-0000-1000-8000-00805f9b34fb"  
-  static NOTIFY_CHAR_UUID = "0000fff1-0000-1000-8000-00805f9b34fb"
+  static TX_RX_SERVICE = "0000fff0-0000-1000-8000-00805f9b34fb";
+  static NOTIFY_CHAR_UUID = "0000fff1-0000-1000-8000-00805f9b34fb";
+  static WRITE_CHAR_UUID = "0000fff2-0000-1000-8000-00805f9b34fb";
 
    static async test(data=["a1000000650000000000180103440018004800640531ff8000002710000100010000000000000000000100020000ffff00000000000000000000000000000000000000000000000000000000000000000000418b",
                     "a20000006500000000001801035600040cfb0cfd0cfb0cfaffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff000300cd00c000befc18fc18fc18fc18fc18fc18976a"
@@ -75,7 +126,7 @@ class EcoWorthyBW02 extends BTSensor {
   static ImageFile = "EcoWorthyBW02.webp"
   
   async initSchema(){
-      super.initSchema()
+      await super.initSchema()
       this.addDefaultParam("batteryID")
      
       this.addDefaultPath('voltage','electrical.batteries.voltage')
@@ -83,8 +134,7 @@ class EcoWorthyBW02 extends BTSensor {
         (buffer)=>{return buffer.readUInt16BE(20) / 100}
 
       this.addDefaultPath('current','electrical.batteries.current')
-        .read=
-        (buffer)=>{return buffer.readInt16BE(22) / 100} 
+        .read=(buffer)=>{return buffer.readInt16BE(22) / (buffer.ecoWorthyVersion === 2 ? 10 : 100)}
       
       this.addDefaultPath('remainingCapacity','electrical.batteries.capacity.remaining')
         //.read=(buffer)=>{return (buffer.readUInt16BE(8) / 100)*3600} 
@@ -94,6 +144,9 @@ class EcoWorthyBW02 extends BTSensor {
      
         this.addDefaultPath('SOC','electrical.batteries.capacity.stateOfCharge')
         .read=(buffer)=>{return buffer.readUInt16BE(16)/100} 
+
+      this.addDefaultPath('SOH','electrical.batteries.capacity.stateOfHealth')
+        .read=(buffer)=>{return buffer.readUInt16BE(18)/100}
   
         await this.initGATTConnection()
         await this.initGATTNotifications()
@@ -123,37 +176,60 @@ class EcoWorthyBW02 extends BTSensor {
   }
 
   async initGATTNotifications(){
-      await this.rxChar.startNotifications()
-      
-      this.rxChar.on("valuechanged", (buffer)=>{
-        if (buffer[0]==0xA1){
-           (["current", "voltage", "remainingCapacity", "capacity", "SOC" ]).forEach((tag) =>
-             this.emitData( tag, buffer )
-            )
-        } else 
-          if (buffer[0]==0xA2){
-            
-            if (!this.numberOfCells){
-              this.numberOfCells=buffer[15]
-            }      
-            if (!this.numberOfTemps){
-              this.numberOfTemps=buffer[81]
-            }
-            for (let i=0;i<this.numberOfCells;i++){
-              this.emitData(`cell${i}Voltage`, buffer)
-            }
-            for (let i=0;i<this.numberOfTemps;i++){
-              this.emitData(`temp${i}`, buffer)
+      const receivedCommands = new Set();
+      const onValue = (raw) => {
+        const parsed = parseFrame(raw);
+        if (!parsed) {
+          this.debug(`${this.getName()} ignored unsupported ECO-WORTHY frame: ${Buffer.from(raw).toString("hex")}`);
+          return;
+        }
 
-            }    
+        const { command, data } = parsed;
+        receivedCommands.add(command);
+        data.ecoWorthyVersion = parsed.version;
+        if (command === COMMAND_MAIN) {
+          ["current", "voltage", "remainingCapacity", "capacity", "SOC", "SOH"]
+            .forEach((tag) => this.emitData(tag, data));
+        } else {
+          if (!this.numberOfCells) this.numberOfCells = data[15];
+          if (!this.numberOfTemps) this.numberOfTemps = data[81];
+
+          for (let i = 0; i < this.numberOfCells; i++) {
+            this.emitData(`cell${i}Voltage`, data);
           }
-      })
+          for (let i = 0; i < this.numberOfTemps; i++) {
+            this.emitData(`temp${i}`, data);
+          }
+        }
+      };
+
+      this.rxChar.on("valuechanged", onValue);
+      await this.rxChar.startNotifications();
+      for (const command of INIT_COMMANDS) {
+        try {
+          await this.txChar.writeValueWithResponse(command);
+        } catch (writeError) {
+          try {
+            await this.txChar.writeValueWithoutResponse(command);
+          } catch (fallbackError) {
+            throw new Error(
+              `Failed to send ECO-WORTHY initialization command: ${fallbackError.message}`,
+              { cause: writeError }
+            );
+          }
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        if (receivedCommands.has(COMMAND_MAIN) && receivedCommands.has(COMMAND_CELLS)) {
+          break;
+        }
+      }
   }
 async initGATTConnection(isReconnecting) {
    await super.initGATTConnection(isReconnecting) 
    const gattServer = await this.getGATTServer()
    const txRxService= await gattServer.getPrimaryService(this.constructor.TX_RX_SERVICE)
    this.rxChar = await txRxService.getCharacteristic(this.constructor.NOTIFY_CHAR_UUID)
+   this.txChar = await txRxService.getCharacteristic(this.constructor.WRITE_CHAR_UUID)
   return this  
 }
 
@@ -163,3 +239,6 @@ async initGATTConnection(isReconnecting) {
   }
 }
 module.exports = EcoWorthyBW02;
+module.exports.crc16Modbus = crc16Modbus;
+module.exports.parseFrame = parseFrame;
+module.exports.INIT_COMMANDS = INIT_COMMANDS;

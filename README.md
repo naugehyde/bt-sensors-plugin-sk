@@ -358,6 +358,17 @@ Onboard Raspberry Pi WiFi can cause interference with the onboard Bluetooth resu
 
 One simple solution is to install a USB BT adapter like the [Tp-link UB500-Plus](https://www.tp-link.com/us/home-networking/usb-adapter/ub500-plus/) 
 
+### VictronConnect can't reach a GX device while a battery is connected
+
+On a Victron GX device (Cerbo GX, Ekrano), `vesmart-server` treats every connected Bluetooth device as a phone running VictronConnect. While any GATT sensor is connected, VictronConnect reports the GX device as "already connected to another phone".
+
+To leave the adapter free between readings, poll instead of holding the connection:
+
+- **JBDBMS:** set a polling frequency and turn on *Disconnect between polls*.
+- **EctiveBMS:** set a polling frequency. Each poll connects, waits for one frame and disconnects.
+
+Avoid a polling frequency close to 60 seconds on a GX device. `vesmart-server` starts a 60-second timer for every connection and drops a device that is still resolving its services when the timer fires, which is exactly when the next poll is connecting. 90 seconds works.
+
 ### USB 3.0 and HDMI interference
 
 Poorly shielded USB 3.0 and HDMI (5ghz) can interfere with BT transmission (2.4ghz).

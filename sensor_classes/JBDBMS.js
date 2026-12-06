@@ -38,6 +38,36 @@ class JBDBMS extends BTSensor {
   }
   static ImageFile = "JBDBMS.webp";
 
+  static RESPONSE_TIMEOUT_MS = 30000;
+  // Between polls a lost reply is common right after connecting, and the next
+  // request is answered at once: wait briefly, then ask again.
+  static POLL_RESPONSE_TIMEOUT_MS = 3000;
+  static POLL_REQUEST_TRIES = 3;
+
+  get responseTimeoutMs() {
+    return (
+      this._responseTimeoutMs ??
+      (this.disconnectBetweenPolls
+        ? this.constructor.POLL_RESPONSE_TIMEOUT_MS
+        : this.constructor.RESPONSE_TIMEOUT_MS)
+    );
+  }
+  set responseTimeoutMs(ms) {
+    this._responseTimeoutMs = ms;
+  }
+
+  async request(command) {
+    const tries = this.disconnectBetweenPolls ? this.constructor.POLL_REQUEST_TRIES : 1;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.getBuffer(command);
+      } catch (e) {
+        if (attempt >= tries || !/timed out/.test(e?.message)) throw e;
+        this.debug(`${this.getName()}::request(0x${command.toString(16)}) no reply, asking again`);
+      }
+    }
+  }
+
   jbdCommand(command) {
     return [0xdd, 0xa5, command, 0x00, 0xff, 0xff - (command - 1), 0x77];
   }
@@ -54,6 +84,13 @@ class JBDBMS extends BTSensor {
 
     super.initSchema();
     this.addDefaultParam("batteryID");
+    this.addGATTParameter("disconnectBetweenPolls", {
+      title: "Disconnect between polls",
+      description:
+        "Connect only to read, then disconnect until the next poll. Frees the Bluetooth adapter between readings, e.g. so VictronConnect can reach a Victron GX device. Needs a polling frequency.",
+      type: "boolean",
+      default: false,
+    });
 
     this.addDefaultPath("voltage", "electrical.batteries.voltage").read = (
       buffer
@@ -279,16 +316,17 @@ class JBDBMS extends BTSensor {
         clearTimeout(timer);
       };
 
+      const timeoutMs = this.responseTimeoutMs;
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
         cleanup();
         reject(
           new Error(
-            `Response timed out (+30s) from JBDBMS device ${this.getName()}. `
+            `Response timed out (+${timeoutMs / 1000}s) from JBDBMS device ${this.getName()}. `
           )
         );
-      }, 30000);
+      }, timeoutMs);
 
       const valChanged = async (buffer) => {
         if (settled) return;
@@ -365,6 +403,8 @@ class JBDBMS extends BTSensor {
       this.setError(e.message);
     }
 
+    // connecting for one poll: the poll itself is the first request
+    if (this.disconnectBetweenPolls) return;
     try {
       // FIXME not really needed?
       await this.getBuffer(0x03);
@@ -376,7 +416,7 @@ class JBDBMS extends BTSensor {
   }
 
   async getAndEmitBatteryInfo() {
-    return this.getBuffer(0x03).then((buffer) => {
+    return this.request(0x03).then((buffer) => {
       [
         "current",
         "voltage",
@@ -409,7 +449,7 @@ class JBDBMS extends BTSensor {
   }
 
   async getAndEmitCellVoltages() {
-    return this.getBuffer(0x4).then((buffer) => {
+    return this.request(0x4).then((buffer) => {
       for (let i = 0; i < this.numberOfCells; i++) {
         this.emitData(`cell${i}Voltage`, buffer);
       }
@@ -420,6 +460,9 @@ class JBDBMS extends BTSensor {
     this.debug(
       `${this.getName()}::initGATTInterval pollFreq=${this?.pollFreq}`
     );
+    // connect, read, disconnect: BTSensor's own polling
+    if (this.disconnectBetweenPolls) return super.initGATTInterval();
+
     this.intervalID = setInterval(
       async () => {
         this._error = false;
@@ -439,11 +482,11 @@ class JBDBMS extends BTSensor {
     }
   }
 
-  async deactivateGATT() {
+  async deactivateGATT({ betweenPolls = false } = {}) {
     this.debug(`${this.getName()}::deactivateGATT`);
 
     // FIXME added this. needed any more?
-    if (this.intervalID) {
+    if (this.intervalID && !betweenPolls) {
       clearInterval(this.intervalID);
     }
 

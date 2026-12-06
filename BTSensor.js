@@ -1186,9 +1186,7 @@ class BTSensor extends EventEmitter {
                 // fresh install. Falls back to the old behaviour on servers too
                 // old to have the method.
                 if (typeof this._app.setDefaultMetadata === 'function') {
-                    const defaultsSet = this._app.setDefaultMetadata(preparedPath, metaValue)
-                    if (pathMeta?.legacyUnit)
-                        this.replaceLegacyUnit(id, preparedPath, pathMeta, defaultsSet)
+                    this._app.setDefaultMetadata(preparedPath, metaValue)
                 } else {
                     this._app.handleMessage(id,
                     {
@@ -1199,24 +1197,6 @@ class BTSensor extends EventEmitter {
             }
         })
 	}
-
-    // setDefaultMetadata never replaces a stored unit, so a unit published
-    // wrongly by an earlier release would stick. Replace it while it still is
-    // exactly that old unit; the meta delta leaves zones and displayUnits
-    // alone. Wait for setDefaultMetadata first: it may re-send the stored
-    // meta, old unit included, after writing baseDeltas.json.
-    replaceLegacyUnit(id, preparedPath, pathMeta, defaultsSet){
-        if (typeof this._app.getMetadata !== 'function') return
-        Promise.resolve(defaultsSet).catch(()=>{}).then(()=>{
-            const storedUnits = this._app.getMetadata('vessels.self.' + preparedPath)?.units
-            if (storedUnits === pathMeta.legacyUnit)
-                this._app.handleMessage(id,
-                {
-                updates:
-                    [{ meta: [{path: preparedPath, value: { units: pathMeta.unit } }]}]
-                })
-        })
-    }
 
 	 initPaths(deviceConfig, id){
         const source = this.getName()

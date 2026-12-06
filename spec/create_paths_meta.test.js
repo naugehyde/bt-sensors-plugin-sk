@@ -19,7 +19,6 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 
 const JBDBMS = require("../sensor_classes/JBDBMS.js");
-const VictronSolarCharger = require("../sensor_classes/VictronSolarCharger.js");
 
 // Enough of a SignalK app to catch what createPaths sends. Pass
 // withSetDefaultMetadata: false to simulate an older server that only
@@ -33,7 +32,7 @@ function appStub({ withSetDefaultMetadata = true } = {}) {
     debug() {},
     setPluginError() {},
     handleMessage(id, delta) {
-      deltas.push({ id, ...delta });
+      deltas.push(delta);
     },
   };
   if (withSetDefaultMetadata) {
@@ -114,52 +113,6 @@ test("createPaths falls back to a raw meta delta on servers without setDefaultMe
   );
   assert.ok(voltageMeta, "voltage path must be published");
   assert.equal(voltageMeta.value.units, "V");
-});
-
-// VictronSolarCharger published yieldToday as "Wh" before it switched to J.
-const YIELD_PATH = "electrical.solar.mppt1.yieldToday";
-
-// Like the server, setDefaultMetadata keeps the stored unit and re-sends the
-// stored meta after an async file write; meta deltas merge into it.
-async function solarChargerWithStoredUnits(storedUnits) {
-  const app = appStub({ withSetDefaultMetadata: true });
-  app.yieldMeta = storedUnits ? { units: storedUnits } : undefined;
-  app.getMetadata = () => app.yieldMeta;
-  app.setDefaultMetadata = async (path, value) => {
-    app.setDefaultMetadataCalls.push({ path, value });
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    if (path === YIELD_PATH)
-      app.handleMessage("server", {
-        updates: [{ meta: [{ path, value: { ...value, ...app.yieldMeta } }] }],
-      });
-    return true;
-  };
-  const sensor = new VictronSolarCharger({}, { id: "mppt1" });
-  sensor._app = app;
-  await sensor.initSchema();
-  sensor.createPaths(configWithDefaultPaths(sensor), "test-plugin");
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  return app.deltas.flatMap((d) =>
-    d.updates.flatMap((u) => u.meta.map((m) => ({ id: d.id, ...m })))
-  );
-}
-
-test("createPaths replaces a stored legacy unit with the current one", async () => {
-  const metas = await solarChargerWithStoredUnits("Wh");
-  // sent after the server's re-send of the stored meta, so it wins
-  assert.deepEqual(metas.at(-1), {
-    id: "test-plugin",
-    path: YIELD_PATH,
-    value: { units: "J" },
-  });
-});
-
-test("createPaths leaves stored units alone that are not a legacy unit", async () => {
-  for (const storedUnits of ["J", "kWh", undefined]) {
-    const metas = await solarChargerWithStoredUnits(storedUnits);
-    const own = metas.filter((m) => m.id === "test-plugin");
-    assert.equal(own.length, 0, `stored units ${storedUnits}`);
-  }
 });
 
 test("createPaths skips tags with no path configured", async () => {

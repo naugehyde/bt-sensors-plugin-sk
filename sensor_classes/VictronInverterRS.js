@@ -29,10 +29,9 @@ class VictronInverterRS extends VictronSensor{
             (buff)=>{return this.NaNif(buff.readUInt16LE(4), 0xffff)})
             .default='electrical.inverters.{id}.power'
         
-        const yieldMd = this.addMetadatum('yieldToday','J', 'yield today in joules',
+        this.addMetadatum('yieldToday','J', 'yield today in joules',
             (buff)=>{return this.NaNif(buff.readUInt16LE(6), 0xffff)*36000}) // 0.01 kWh units, 1 unit = 36000 J
-        yieldMd.default='electrical.inverters.{id}.yieldToday'
-        yieldMd.legacyUnit="W"
+            .default='electrical.inverters.{id}.yieldToday'
  
         this.addMetadatum('acOutPower','W', 'AC out power in watts',
             (buff)=>{return this.NaNif(buff.readInt16LE(8), 0x7fff)})

@@ -768,7 +768,8 @@ class BTSensor extends EventEmitter {
            this.debug(error);
            this.setError(`Unable to emit values for device: ${error.message}`);
          } finally {
-           await this.deactivateGATT().catch((e) => {
+           // betweenPolls: only the connection ends here, not the polling
+           await this.deactivateGATT({ betweenPolls: true }).catch((e) => {
              this.debug(`Error deactivating GATT Connection: ${e.message}`);
            });
            this.setState("WAITING");

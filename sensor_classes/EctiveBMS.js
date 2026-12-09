@@ -220,9 +220,50 @@ usingGATT(){
       return true
 }
 
-emitGATT(){
-  //do nothing
-}
+  static FRAME_TIMEOUT_MS = 15000
+
+  /**
+   * With pollFreq set the battery is read once per poll: listen until one whole
+   * frame has arrived, then stop, so BTSensor::initGATTInterval() can disconnect
+   * until the next poll. Without pollFreq, data streams over a held connection
+   * (initGATTNotifications) and there is nothing to do here.
+   */
+  async emitGATT(){
+    if (!this.pollFreq) return
+    const timeoutMs = this?.frameTimeoutMs ?? this.constructor.FRAME_TIMEOUT_MS
+    let timer, onFrame
+    try {
+      await new Promise((resolve, reject) => {
+        onFrame = (b) => {
+          this.emitValuesFrom(b)
+          resolve()
+        }
+        this._dataManager.once("valuechanged", onFrame)
+        timer = setTimeout(
+          () => reject(new Error(`(${this.getName()}) no data within ${timeoutMs} ms`)),
+          timeoutMs
+        )
+        this.startFrameStream().catch(reject)
+      })
+    } finally {
+      clearTimeout(timer)
+      this._dataManager.off("valuechanged", onFrame)
+      await this.stopGATTNotifications(this.rxChar)
+    }
+  }
+
+  async startFrameStream(){
+    // a frame cut off by the last disconnect must not be glued to a new one
+    this._dataManager.buffer = Buffer.from([])
+    this.rxChar.on("valuechanged", (buffer)=>{
+      try {
+        this._dataManager.add(buffer)
+      } catch (e){
+        this.debug(`(${this.getName()}): ${e.message}`)
+      }
+    })
+    await this.rxChar.startNotifications()
+  }
 
   verifyData(d1,d2){
           if (d1.length!==d2.toString("utf8").length/2) {
@@ -234,16 +275,9 @@ emitGATT(){
 
 
   async initGATTNotifications(){
-         await this.rxChar.startNotifications()
+         await this.startFrameStream()
          this.debug(`(${this.getName()}) Notifications started`)
 
-         this.rxChar.on("valuechanged", (buffer)=>{
-            try {
-              this._dataManager.add(buffer)
-            } catch (e){
-              this.debug(`(${this.getName()}): ${e.message}`)
-            }
-         })
         this._dataManager.on("valuechanged", (b)=>{
           this.emitValuesFrom(b)
         } )

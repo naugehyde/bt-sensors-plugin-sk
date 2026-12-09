@@ -35,8 +35,8 @@ class VictronSolarCharger extends VictronSensor{
                           * (this.NaNif(buff.readInt16LE(4),0x7FFF)/10)})
             .default="electrical.solar.{id}.dc.power"
 
-        this.addMetadatum('yield','Wh', 'yield today in Watt-hours', 
-            (buff)=>{return this.NaNif(buff.readUInt16LE(6),0xFFFF)*10})
+        this.addMetadatum('yield','J', 'yield today in joules',
+            (buff)=>{return this.NaNif(buff.readUInt16LE(6),0xFFFF)*36000}) // 0.01 kWh units, 1 unit = 36000 J
             .default="electrical.solar.{id}.yieldToday"
 
         this.addMetadatum('solarPower','W', 'solar power', 

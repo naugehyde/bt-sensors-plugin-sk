@@ -21,7 +21,7 @@ class Inkbird extends BTSensor{
 
         this.addDefaultPath('temp','environment.temperature')
         this.addDefaultPath('battery', 'sensors.batteryStrength')
-        if (this.getName() == 'sps'){
+        if (this.currentProperties.Name == 'sps'){
             this.addDefaultPath('humidity','environment.humidity')
         }
     }
@@ -42,7 +42,7 @@ class Inkbird extends BTSensor{
             this.emit("temp", parseFloat((273.15+(key_i & 0x8000 ? key_i - 0x10000 : key_i)/100).toFixed(2))) ;
             this.emit('battery', data[5]/100)
             if (this.getPath('humidity')) {
-                this.emit("humidity", data.readUInt16LE(0)/100);
+                this.emit("humidity", data.readUInt16LE(0)/10000);
             }
         }
    }                         

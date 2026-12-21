@@ -71,7 +71,14 @@ class UFrigo extends BTSensor {
     return null;
   }
 
-  pollFreq = 30;
+  static DefaultPollFreq = 30;
+
+  constructor(device, config = {}, gattConfig = {}) {
+    super(device, config, gattConfig);
+    // Not a class field: that would run after BTSensor's constructor and
+    // replace the user's configured pollFreq.
+    this.pollFreq ??= UFrigo.DefaultPollFreq;
+  }
 
   getManufacturer() {
     return UFrigo.Manufacturer;
@@ -100,7 +107,13 @@ class UFrigo extends BTSensor {
   initSchema() {
     super.initSchema();
     this.getGATTParams()["useGATT"].default = true;
-    this.getGATTParams()["pollFreq"].default = this.pollFreq;
+    this.getGATTParams()["pollFreq"].default = UFrigo.DefaultPollFreq;
+    this.getGATTParams()["keepConnected"] = {
+      title: "Keep the connection open between polls",
+      description: "Fewer connects, but the fridge's phone app may not be able to connect meanwhile",
+      type: "boolean",
+      default: false,
+    };
 
     this.addDefaultParam("zone").default = "inside.refrigerator";
     this.addParameter("zone2", {

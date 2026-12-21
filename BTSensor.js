@@ -18,6 +18,56 @@ const BTCompanies = require('./bt_co.json');
 // `let`: replaced after a D-Bus reconnect, see resetConnectQueue().
 let connectQueue = new AutoQueue()
 
+/*
+ * BlueZ can end up reporting a device as Connected while the kernel has no
+ * link to it (seen on bluez 5.66 when an LE link drops during connection
+ * setup). In that state a D-Bus Disconnect() never returns and
+ * ServicesResolved never changes, so every un-timed await on them hangs for
+ * good, and with it the shared connect queue and the poll loop.
+ */
+// Limits in ms for BlueZ calls that can hang; see BTSensor.GATTTimeouts.
+const GATT_TIMEOUTS = { disconnect: 10000, discovery: 5000, resolve: 20000 }
+const STALE_STRIKES = 2 // consecutive polls with a stale-link symptom before notifying
+// A device that is simply switched off also loses its object, so do not
+// interrupt everyone's scanning on every poll for it.
+const DISCOVERY_RESTART_MIN_INTERVAL_MS = 5 * 60 * 1000
+// Connect timings of a polled sensor (see connectDevice() and pollGATT()):
+//  slow:    an attempt that ran this long (timeout or late abort) was pending
+//           in bluetoothd long enough that an immediate retry can end stale.
+//  instant: a Connect that returns this fast did not reach the controller;
+//           BlueZ believes it is still connected (the stale link itself).
+const CONNECT_TIMINGS = { slow: 15000, instant: 100 }
+
+class TimeoutError extends Error {}
+
+/*
+ * When the adapter's LE scan stalls (seen on an RTL8761BU dongle: Discovering
+ * stays true but no advertisements arrive), BlueZ drops its temporary device
+ * objects after TemporaryTimeout (30 s). Calls on the vanished object then fail
+ * with this error, and a GATT sensor polled less often than that never gets a
+ * successful connect to bring scanning back.
+ */
+function isMissingObjectError(e) {
+    const type = e?.type ?? ""
+    // A stale GATT service/characteristic proxy is not a missing device
+    if (/org\.bluez\.Gatt|\/service[0-9a-f]{4}/i.test(e?.message ?? "")) return false
+    // node-ble's own wording when the cached proxy lost the Device1 interface
+    return /UnknownObject|UnknownMethod/.test(type) ||
+        /doesn't exist|UnknownObject|UnknownMethod|interface not found in proxy object/.test(e?.message ?? "")
+}
+
+/**
+ * Rejects with a TimeoutError if `promise` has not settled within `ms`.
+ * The underlying operation is not cancelled; its late result is ignored.
+ */
+function withTimeout(promise, ms, message) {
+    let timer
+    const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new TimeoutError(message)), ms)
+    })
+    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
+}
+
 /**
  * @global A map of company names keyed by their Bluetooth ID
  * {@link ./sensor_classes/bt_co.json} file derived from bluetooth-sig source:
@@ -89,6 +139,10 @@ class BTSensor extends EventEmitter {
     static DistanceManagerSingleton= new DistanceManager({DISTANCE_FIND_LAST_FEW_SAMPLE_TIME_FRAME_MILLIS:60000}) 
 
     static IsRoaming = false;
+
+    // Overridable (tests use short values); read at call time.
+    static GATTTimeouts = GATT_TIMEOUTS
+    static ConnectTimings = CONNECT_TIMINGS
 
     static SensorDomains={
         unknown: { name: "unknown", description: "Unknown sensor domain "},
@@ -452,17 +506,38 @@ class BTSensor extends EventEmitter {
     }
 
     async getGATTServer(){
-        if (!this._gattServer) 
-            this._gattServer = await this.device.gatt()
+        if (!this._gattServer)
+            // node-ble's gatt() waits for ServicesResolved without a limit
+            this._gattServer = await withTimeout(
+                this.device.gatt(),
+                BTSensor.GATTTimeouts.resolve,
+                `GATT services not resolved after ${BTSensor.GATTTimeouts.resolve}ms`
+            )
         return this._gattServer
     }
     async activateGATT(isReconnecting=false){
         this.setState("ACTIVATING GATT")
+        if (this.pollFreq) {
+            // Each poll connects again when it needs to, so a failed Connect here must
+            // not end the sensor: after an SK restart one Connect can hang in a scan race
+            // (2026-12-16 15:32) and the sensor was then never polled again.
+            let connected = true
+            try {
+                await this.initGATTConnection(isReconnecting)
+            } catch (e) {
+                connected = false
+                this.debug(`First connect failed (${e.message}); polling again in ${this.pollFreq}s.`)
+                this.setError(`Unable to connect: ${e.message}`)
+                // Cancels a Connect that bluetoothd may still have pending.
+                await this.deactivateGATT().catch((e) =>
+                    this.debug(`Error disconnecting after the failed connect: ${e.message}`))
+            }
+            if (connected && this.keepConnected) this._keptLinkSince = Date.now()
+            await this.initGATTInterval(connected)
+            return
+        }
         await this.initGATTConnection(isReconnecting)
-        if (this.pollFreq) 
-            await this.initGATTInterval()
-        else 
-            await this.initGATTNotifications()
+        await this.initGATTNotifications()
         
     }
 
@@ -480,6 +555,7 @@ class BTSensor extends EventEmitter {
         }
     }
     async deactivateGATT(){
+        this._keptLinkSince = undefined
         if (this.device) {
             this.debug(`Disconnecting from GATT server...`)
             await this.deviceDisconnect()  
@@ -534,7 +610,8 @@ class BTSensor extends EventEmitter {
 
         if (!path.pattern)
             path.pattern=//"^(?:[^{}\\s]*\\{[a-zA-Z0-9]+\\}[^{}\\s]*|[^{}\\s]*)$"
-                "^((\\{[a-zA-Z0-9]+\\}|[a-zA-Z0-9]+))(\\.(\\{[a-zA-Z0-9]+\\}|[a-zA-Z0-9]+))*$"
+                // blank is allowed: it means "do not publish this value"
+                "^(((\\{[a-zA-Z0-9]+\\}|[a-zA-Z0-9]+))(\\.(\\{[a-zA-Z0-9]+\\}|[a-zA-Z0-9]+))*)?$"
         this._schema.properties.paths.properties[tag]=path
         return this._schema.properties.paths.properties[tag]
     }
@@ -599,6 +676,7 @@ class BTSensor extends EventEmitter {
     async connectDevice( isReconnecting, retries=5, retryInterval=3, autoReconnect=false){
         let lastError;
         for (let attempts = 0; attempts<retries; attempts++) {
+            const attemptStarted = Date.now()
             try
             {
                 this.debug( `Trying to connect (attempt # ${attempts +1}) to Bluetooth device.` );
@@ -608,6 +686,20 @@ class BTSensor extends EventEmitter {
 
             catch (e){
                 lastError = e;
+                // A Connect that hung in bluetoothd (our timeout, or its own late
+                // le-connection-abort-by-local) can leave it half done. A retry then
+                // "succeeds" at once without reaching the controller and leaves BlueZ
+                // marked Connected with no link (the stale state recordStaleSymptom()
+                // watches for). Polled sensors give up and let the next poll try again;
+                // the poll's own disconnect cancels the pending Connect. Short aborts
+                // are harmless and still retried.
+                const elapsed = Date.now() - attemptStarted
+                if (this.pollFreq &&
+                    (e instanceof TimeoutError || elapsed >= BTSensor.ConnectTimings.slow)) {
+                    this.debug(`Connect failed after ${elapsed}ms; not retrying until the next poll.`)
+                    this._slowConnectFailed = true
+                    throw e
+                }
                 this.debug(`Error connecting to device. Retrying... `);
                 await new Promise((r) => setTimeout(r, retryInterval*1000));
 
@@ -644,15 +736,18 @@ class BTSensor extends EventEmitter {
                 connectTimeoutID = setTimeout(() => {
                     const e = `Connect timed out. Unable to connect after ${timeout}ms.`
                     this.setError(e)
-                    reject(new Error(e))
+                    reject(new TimeoutError(e))
                 }, timeout)
             })
+            this._lastConnectCallMs = undefined
             try {
+                const callStarted = Date.now()
                 await Promise.race([this.device.helper.callMethod('Connect'), connectTimeout])
+                this._lastConnectCallMs = Date.now() - callStarted
                 await new Promise(resolve => setTimeout(resolve, 2000));
             } catch (e) {
                 this.debug(e)
-                throw new Error(e.message)
+                throw e instanceof TimeoutError ? e : new Error(e.message)
             }
             finally {
                 clearTimeout(connectTimeoutID)
@@ -719,12 +814,7 @@ class BTSensor extends EventEmitter {
 
                     You know, the little things.
                 */
-                await this._adapter.helper.callMethod('StopDiscovery')
-
-                //await this._adapter.helper.callMethod('SetDiscoveryFilter', {
-                //    Transport: new Variant('s', this._adapter?._transport??"le")
-                //})
-                await this._adapter.helper.callMethod('StartDiscovery')   
+                await this.restartDiscovery("resume scanning after connect")
                 
             } catch (e){
                 //probably ignorable error. probably.
@@ -736,11 +826,104 @@ class BTSensor extends EventEmitter {
 
     }
     async deviceDisconnect(){
-        await this.stopAllGATTNotifications()
-        await this.device.disconnect()
-        this.setConnected(false)
-        
-    } 
+        try {
+            await this.stopAllGATTNotifications()
+            const ms = BTSensor.GATTTimeouts.disconnect
+            await withTimeout(this.device.disconnect(), ms, `Disconnect did not return within ${ms}ms`)
+        } finally {
+            // BlueZ may drop and recreate the device's GATT objects before the next
+            // connect; a cached server would then hand out dead proxies.
+            this._gattServer = undefined
+            this.setConnected(false)
+        }
+    }
+
+    /**
+     * Counts consecutive polls that show the stale-link symptom and raises a
+     * notification once STALE_STRIKES is reached. Recovery (for example
+     * `bluetoothctl power off && bluetoothctl power on`) is left to the user.
+     */
+    recordStaleSymptom(reason, conclusive=false){
+        this._staleStrikes = (this._staleStrikes ?? 0) + 1
+        // A conclusive symptom needs no second poll to confirm it.
+        if (conclusive) this._staleStrikes = Math.max(this._staleStrikes, STALE_STRIKES)
+        this.debug(`Stale BlueZ connection symptom ${this._staleStrikes}/${STALE_STRIKES}: ${reason}`)
+        if (this._staleStrikes < STALE_STRIKES || this._staleNotified) return
+        this._staleNotified = true
+        const message = `GATT polling of ${this.getName()} is stuck (${reason}). ` +
+            `If it does not recover, power-cycle the Bluetooth adapter.`
+        this.setError(message)
+        this.emitNotification(this.staleNotificationPath(), "alarm", message)
+    }
+
+    clearStaleSymptom(){
+        this._staleStrikes = 0
+        if (!this._staleNotified) return
+        this._staleNotified = false
+        this.unsetError()
+        this.emitNotification(this.staleNotificationPath(), "normal",
+            `GATT communication with ${this.getName()} restored`, [])
+    }
+
+    staleNotificationPath(){
+        return `notifications.sensors.${this.macAndName()}.staleConnection`
+    }
+
+    /**
+     * StopDiscovery + StartDiscovery, re-applying the discovery filter the
+     * plugin started with (BlueZ forgets a client's filter on StopDiscovery).
+     * Each step is time-limited and its failure only logged.
+     */
+    async restartDiscovery(reason){
+        const adapter = this._adapter
+        if (!adapter?.helper) return
+        this.debug(`Restarting discovery: ${reason}`)
+        const ms = BTSensor.GATTTimeouts.discovery
+        const step = async (name, ...args) => {
+            try {
+                await withTimeout(adapter.helper.callMethod(name, ...args), ms, `${name} timed out`)
+            } catch (e) {
+                this.debug(`${name} failed: ${e.message}`)
+            }
+        }
+        await step('StopDiscovery')
+        if (adapter._discoveryFilter)
+            await step('SetDiscoveryFilter', adapter._discoveryFilter)
+        await step('StartDiscovery')
+    }
+
+    async restartDiscoveryForMissingObject(reason){
+        const now = Date.now()
+        if (now - (this._lastDiscoveryRestart ?? 0) < DISCOVERY_RESTART_MIN_INTERVAL_MS) return
+        this._lastDiscoveryRestart = now
+        await this.restartDiscovery(reason)
+    }
+
+    /**
+     * @returns {Promise<{present: boolean|undefined, connected: boolean|undefined}>}
+     * present is false when BlueZ no longer has the device object.
+     */
+    async probeDevice(){
+        try {
+            const connected = await withTimeout(this.device.isConnected(), BTSensor.GATTTimeouts.discovery,
+                'Connected property read timed out')
+            return { present: true, connected }
+        } catch (e) {
+            if (isMissingObjectError(e)) return { present: false, connected: false }
+            this.debug(`Unable to read Connected property: ${e.message}`)
+            return { present: undefined, connected: undefined }
+        }
+    }
+
+    async isDeviceConnected(){
+        try {
+            return await withTimeout(this.device.isConnected(), BTSensor.GATTTimeouts.discovery,
+                'Connected property read timed out')
+        } catch (e) {
+            this.debug(`Unable to read Connected property: ${e.message}`)
+            return undefined
+        }
+    }
 
     async stopGATTNotifications(gattCharacteristic) {
         if (gattCharacteristic){
@@ -756,30 +939,100 @@ class BTSensor extends EventEmitter {
     }
     /**
      * The function calls #emitGATT() at the specified interval then calls deactivateGATT() 
-     * which disconnects from the device. 
+     * which disconnects from the device. With keepConnected the link stays open between
+     * polls and is only closed when a poll fails or the sensor stops.
      */
 
-    async initGATTInterval(){
-        async function _emitGATT() {
+    async initGATTInterval(pollNow=true){
+        // Without a connect made just before, the first poll is judged like any other.
+        this._gattPolls = pollNow ? 0 : 1
+        this._stopped = false
+        if (pollNow) this.pollGATT()
+        this.intervalID = setInterval(() => this.pollGATT(), this.pollFreq*1000)
+    }
+
+    /**
+     * One poll: connect, emitGATT(), disconnect (or, with keepConnected,
+     * emitGATT() over the link left open by an earlier poll). Watches for the stale BlueZ
+     * link described at GATT_TIMEOUTS and reports it via recordStaleSymptom().
+     */
+    async pollGATT(){
+        // A poll that is still stuck must not get a second one stacked on top.
+        if (this._gattPollRunning) {
+            this.debug(`Previous GATT poll still running, skipping this one`)
+            return
+        }
+        this._gattPollRunning = true
+        let stale = null
+        let conclusive = false
+        let keepLink = false
+        const firstPoll = this._gattPolls++ === 0
+        this._lastConnectCallMs = undefined
+        this._slowConnectFailed = false
         try {
-           await this.initGATTConnection(true);
+           const { present, connected } = await this.probeDevice()
+           if (present === false) {
+               stale = "device object gone from BlueZ: device off, or scan stalled"
+               await this.restartDiscoveryForMissingObject(stale)
+               throw new Error(stale)
+           }
+           const reuseLink = this._keptLinkSince !== undefined && connected === true
+           if (this._keptLinkSince !== undefined && !reuseLink) {
+               const age = Math.round((Date.now() - this._keptLinkSince)/1000)
+               this.debug(`Kept link was lost; it had been open for at most ${age}s. Reconnecting.`)
+               // Drops the old link's listeners, which would otherwise fire twice.
+               await this.deactivateGATT().catch((e) =>
+                   this.debug(`Error cleaning up the lost link: ${e.message}`))
+           }
+           if (!reuseLink) {
+               // A poll that does not keep its link ends with a disconnect, so a device
+               // that BlueZ still calls connected at the start of a later poll is a stale link.
+               if (!firstPoll && connected === true)
+                   stale = "still connected at the start of a poll"
+               try {
+                   await this.initGATTConnection(true);
+               } catch (e) {
+                   if (isMissingObjectError(e)) {
+                       stale = "device object gone from BlueZ: device off, or scan stalled"
+                       await this.restartDiscoveryForMissingObject(stale)
+                   }
+                   throw e
+               }
+           }
            await this.emitGATT();
+           // stopListening() may have run meanwhile: then nobody would close the link later.
+           keepLink = !!this.keepConnected && !this._stopped
+           if (keepLink && !reuseLink) this._keptLinkSince = Date.now()
+           stale = null
+           this.clearStaleSymptom()
+           if (this._error) this.unsetError()
          } catch (error) {
            this.debug(error);
            this.setError(`Unable to emit values for device: ${error.message}`);
+           // Each poll ends disconnected, so a Connect that returned at once without
+           // giving a working link means BlueZ is stuck believing it is connected.
+           if (!firstPoll && this._lastConnectCallMs !== undefined &&
+               this._lastConnectCallMs < BTSensor.ConnectTimings.instant) {
+               stale = `Connect returned in ${this._lastConnectCallMs}ms without a link`
+               conclusive = true
+           }
          } finally {
-           await this.deactivateGATT().catch((e) => {
+           if (!keepLink) await this.deactivateGATT().catch((e) => {
              this.debug(`Error deactivating GATT Connection: ${e.message}`);
+             if (e instanceof TimeoutError) {
+               // A hung Connect followed by a Disconnect that never returns is the
+               // kernel losing the link it just made (2026-12-12 19:17 capture):
+               // no need to wait for a second poll to be sure.
+               if (this._slowConnectFailed) {
+                   stale = "Connect hung, then Disconnect never returned"
+                   conclusive = true
+               } else stale = stale ?? "Disconnect never returned"
+             }
            });
+           if (stale) this.recordStaleSymptom(stale, conclusive)
            this.setState("WAITING");
+           this._gattPollRunning = false
         }
-        }
-        _emitGATT = _emitGATT.bind(this);
-        _emitGATT()
-        this.intervalID = setInterval( async () => {
-            await _emitGATT()
-        }
-        , this.pollFreq*1000)
     }
 
     /**
@@ -791,8 +1044,7 @@ class BTSensor extends EventEmitter {
     initPropertiesChanged(){
         let lastPropsChanged = -1
         this.device.helper._prepare()
-        this.device.helper.on("PropertiesChanged",
-            ((props)=> {
+        const onProps = ((props)=> {
                 if ( this.minUpdateInterval && 
                      lastPropsChanged>0 && 
                      (Date.now() - lastPropsChanged) < this.minUpdateInterval) {
@@ -808,8 +1060,55 @@ class BTSensor extends EventEmitter {
                     this.debug(`Error occured on ${this.getNameAndAddress()}: ${error?.message??error}`)
                     this.debug(error)
                 }
-            }))
+            })
+        this.device.helper.on("PropertiesChanged", onProps)
+        this.initInterfacesAdded(onProps)
      }
+
+    /*
+     * BlueZ drops a device object TemporaryTimeout (30 s) after its last
+     * advertisement and recreates it on the next one. The advertisement that
+     * recreates it arrives in ObjectManager.InterfacesAdded, not in
+     * PropertiesChanged, so sensors that advertise less often than every 30 s
+     * (e.g. MJWSD05MMC) would never see their data. Feed those props in too.
+     */
+    initInterfacesAdded(onProps){
+        const bus = this.device?.helper?.dbus
+        const path = this.device?.helper?.object
+        if (!bus || !path || typeof bus.getProxyObject !== "function") return
+        this._stopInterfacesAdded?.()
+        let stopped = false
+        let om, listener
+        this._stopInterfacesAdded = () => {
+            stopped = true
+            if (om && listener) om.removeListener("InterfacesAdded", listener)
+            this._stopInterfacesAdded = undefined
+        }
+        BTSensor._getObjectManager(bus).then((objectManager) => {
+            if (stopped) return
+            om = objectManager
+            listener = (addedPath, interfaces) => {
+                if (addedPath !== path) return
+                const props = interfaces?.["org.bluez.Device1"]
+                if (!props) return
+                this.debug(`Device object re-added by BlueZ for ${this.getNameAndAddress()}`)
+                onProps(props)
+            }
+            om.on("InterfacesAdded", listener)
+        }).catch((e) => this.debug(`Unable to watch InterfacesAdded: ${e?.message ?? e}`))
+    }
+
+    static _getObjectManager(bus){
+        if (!BTSensor._objectManagers) BTSensor._objectManagers = new WeakMap()
+        let p = BTSensor._objectManagers.get(bus)
+        if (!p) {
+            p = bus.getProxyObject("org.bluez", "/")
+                .then((obj) => obj.getInterface("org.freedesktop.DBus.ObjectManager"))
+            p.catch(() => BTSensor._objectManagers.delete(bus))
+            BTSensor._objectManagers.set(bus, p)
+        }
+        return p
+    }
     //END instance initialization functions
 
     //Metadata functions
@@ -1073,11 +1372,13 @@ class BTSensor extends EventEmitter {
 
     emit(tag, value){
         super.emit(tag, value)
-        if (this.usingGATT() && tag!=="reachable"){ 
+        if (this.usingGATT() && tag!=="reachable" && tag!=="RSSI"){ 
             //GATT devices get no PropertiesChanged while connected, so a value emit is their contact heartbeat.
             //"reachable" is a status signal, not a data heartbeat: it must not
             //refresh _lastContact (that would reset the no-contact clock and
-            //break detection) nor re-enter setReachable.
+            //break detection) nor re-enter setReachable. "RSSI" is stamped by
+            //_propertiesChanged when an advertisement really arrives; a
+            //re-emitted cached RSSI (clearNoContact) is not contact either.
             this._lastContact=Date.now()
             this.setReachable(true)
         }
@@ -1140,6 +1441,8 @@ class BTSensor extends EventEmitter {
    */
 
     async stopListening(){
+        this._stopped = true
+        this._stopInterfacesAdded?.()
         this.removeAllListeners()
         this.device.removeAllListeners()
         this.device.helper.removeListeners()
@@ -1172,7 +1475,7 @@ class BTSensor extends EventEmitter {
 		Object.keys(this.getPaths()).forEach((tag)=>{
             const pathMeta=this.getPath(tag)
             const path = config.paths[tag]
-            if (!(path===undefined)) {
+            if (path) {
                 const preparedPath = this.preparePath(path)
                 const metaValue = { units: pathMeta?.unit, zones:pathMeta?.zones, renderer:pathMeta?.renderer }
                 // setDefaultMetadata (server plugin API) only persists fields
@@ -1204,7 +1507,7 @@ class BTSensor extends EventEmitter {
 		Object.keys(this.getPaths()).forEach((tag)=>{
             const pathMeta=this.getPath(tag)
 			const path = deviceConfig.paths[tag];
-			if (!(path === undefined)) {
+			if (path) {
                 let preparedPath =  this.preparePath(path)
                 if (tag !== "reachable")
                     this._registeredPaths.push({ path: preparedPath, id, source })
@@ -1301,6 +1604,7 @@ class BTSensor extends EventEmitter {
         );
   }
  notifyNoContact(){
+	 	this._noContact = true
 	 	this.setReachable(false)
         this.clearAllPaths()
     	this._app.handleMessage('bt-sensors-plugin-sk',
@@ -1323,9 +1627,12 @@ class BTSensor extends EventEmitter {
   }
    clearNoContact(){
 	    this.setReachable(true)
+        // Restore the RSSI path cleared by notifyNoContact(), once. Re-sending
+        // the cached value on every health tick made it look live forever.
         const rssi = this.getRSSI()
-        if (Number.isFinite(rssi))
+        if (this._noContact && Number.isFinite(rssi))
             this.emit("RSSI", rssi)
+        this._noContact = false
     	this._app.handleMessage('bt-sensors-plugin-sk',
             {
                 updates: [{
@@ -1371,3 +1678,5 @@ class BTSensor extends EventEmitter {
 }
 
 module.exports = BTSensor   
+module.exports.TimeoutError = TimeoutError
+module.exports.isMissingObjectError = isMissingObjectError

@@ -44,3 +44,34 @@ test("emit() does not stamp _lastContact for a non-GATT sensor", () => {
   // Advertisement sensors are stamped by _propertiesChanged, not emit().
   assert.equal(sensor._lastContact, undefined);
 });
+
+test("emit('RSSI') does not stamp _lastContact for a GATT sensor", () => {
+  // Advertisements stamp contact in _propertiesChanged; a re-emitted cached
+  // RSSI must not count as contact, or no-contact detection can never fire.
+  const sensor = new BTSensor(null, { useGATT: true });
+
+  sensor.emit("RSSI", -82);
+
+  assert.equal(sensor._lastContact, undefined);
+});
+
+test("clearNoContact() re-emits the cached RSSI only when recovering from no contact", () => {
+  const sensor = new BTSensor(null, { useGATT: true });
+  sensor.name = "freezer";
+  sensor.getMacAddress = () => "4B:B3:00:00:C0:00";
+  sensor._app = { handleMessage: () => {}, debug: () => {} };
+  sensor.currentProperties = { RSSI: -82 };
+  sensor._registeredPaths = [];
+  const rssi = [];
+  sensor.on("RSSI", (v) => rssi.push(v));
+
+  sensor.clearNoContact();
+  assert.deepEqual(rssi, [], "steady state: no stale RSSI re-published every health tick");
+
+  sensor.notifyNoContact();
+  sensor.clearNoContact();
+  assert.deepEqual(rssi, [-82], "after a no-contact period the RSSI path is restored once");
+
+  sensor.clearNoContact();
+  assert.deepEqual(rssi, [-82]);
+});

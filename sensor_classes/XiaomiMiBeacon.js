@@ -29,6 +29,8 @@ const DEVICE_TYPES = new Map([
     [0x2542, { name: "Temperature/Humidity Sensor", model: "LYWSD02MMC" }],
     [0x055B, { name: "Temperature/Humidity Sensor", model: "LYWSD03MMC" }],
     [0x2832, { name: "Temperature/Humidity Sensor", model: "MJWSD05MMC" }],
+    [0x4C47, { name: "Temperature/Humidity Sensor", model: "MJWSD05MMC" }],
+    [0x55B5, { name: "Temperature/Humidity Sensor", model: "MJWSD06MMC" }],
     [0x098B, { name: "Door/Window Sensor", model: "MCCGQ02HL" }],
     [0x06D3, { name: "Alarm Clock", model: "MHO-C303" }],
     [0x0387, { name: "Temperature/Humidity Sensor", model: "MHO-C401" }],
@@ -215,6 +217,22 @@ class XiaomiMiBeacon extends BTSensor{
             break
         case 0x4C03:
             this.emit("batteryStrength",dec[3]/100)          
+            break
+        // Newer MiBeacon v5 objects (e.g. MJWSD05MMC product 0x4C47), as in xiaomi-ble's parser
+        case 0x4801:
+            this.emit("temp",dec.readFloatLE(3)+273.15)
+            break
+        case 0x4802:
+            this.emit("humidity",dec[3]/100)
+            break
+        case 0x4803:
+            this.emit("batteryStrength",dec[3]/100)
+            break
+        case 0x4808:
+            this.emit("humidity",dec.readFloatLE(3)/100)
+            break
+        case 0x4C08: // float humidity, e.g. MJWSD06MMC
+            this.emit("humidity",dec.readFloatLE(3)/100)
             break
         
         default:

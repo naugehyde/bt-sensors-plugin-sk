@@ -11,6 +11,7 @@ const MissingAdapter = require("./MissingAdapter.js")
 const { createChannel, createSession } = require("better-sse");
 const { clearTimeout } = require('timers')
 const loadClassMap = require('./classLoader.js')
+const MISSING_SENSOR_RETRY_MS = 120000
 class MissingSensor  {
 
 	constructor(config){
@@ -287,6 +288,7 @@ module.exports =   function (app) {
 		const { bluetooth } = getBluetoothSession()
 		var adapterID=options.adapter
 		var foundConfiguredDevices=0
+		const retriedConfigs = new WeakSet()
 
 		if (Object.keys(options).length==0){ //empty config means initial startup. save defaults and enabled=true. 
 			let json = {configuration:{adapter:"hci0", transport:"le", discoveryTimeout:30, discoveryInterval:10}, enabled:true, enableDebug:false}
@@ -501,10 +503,12 @@ module.exports =   function (app) {
 				}, 30000);
 				if (transport) {
 					plugin.debug(`Setting Bluetooth transport option to ${transport}. DuplicateData to ${duplicateData}`)
-					await adapter.helper.callMethod('SetDiscoveryFilter', {
+					// kept so sensors can re-apply it when they restart discovery
+					adapter._discoveryFilter = {
 						Transport: new Variant('s', transport),
 						DuplicateData: new Variant('b', duplicateData)
-					  })
+					}
+					await adapter.helper.callMethod('SetDiscoveryFilter', adapter._discoveryFilter)
 					}
 				await adapter.helper.callMethod('StartDiscovery') 
 				clearTimeout(discoTimeout)
@@ -538,7 +542,10 @@ module.exports =   function (app) {
 				updateSensor(sensor)			
 			})
 			sensor.on("errorDetected",(error)=>{
-				updateSensor(sensor)		
+				updateSensor(sensor)
+				// A sensor's error replaces the plugin status; put it back once no sensor is in error.
+				if (!error && !Array.from(sensorMap.values()).some((s)=>s?._error))
+					plugin.setStatusText(`Listening to ${activeDevices()} sensors.`)
 			})
 			sensor.on("debug", ()=>{
 				updateSensor(sensor)			
@@ -706,9 +713,24 @@ module.exports =   function (app) {
 					if (deviceConfig.active) 
 						plugin.setError(msg)
 					const sensor=new MissingSensor(deviceConfig)
-					++foundConfiguredDevices
+					if (!retriedConfigs.has(deviceConfig)) ++foundConfiguredDevices
 					
 					addSensorToList(sensor) //add sensor to list with known options
+
+					// With discoveryInterval 0 nothing else retries a missing sensor, so a
+					// transient failure at startup (e.g. BlueZ dropping the device object
+					// between waitDevice() and GetAll) would leave it missing until restart.
+					if (deviceConfig.active)
+						setTimeout(()=>{
+							if (plugin.stopped || startNumber != starts) return
+							if (sensorMap.get(sensor.getMacAddress()) !== sensor) return
+							retriedConfigs.add(deviceConfig)
+							plugin.debug(`Retrying missing sensor ${deviceNameAndAddress(deviceConfig)}`)
+							// MissingSensor has no event emitter, so not removeSensorFromList()
+							sensorMap.delete(sensor.getMacAddress())
+							channel.broadcast({mac:sensor.getMacAddress()},"removesensor")
+							initConfiguredDevice(deviceConfig)
+						}, MISSING_SENSOR_RETRY_MS)
 				
 				})
 		}

@@ -91,3 +91,10 @@ test("identifies fridges by advertised name", async () => {
     UFrigo.getDeviceProp = orig;
   }
 });
+
+test("configured pollFreq is not overridden by the class default", () => {
+  // A `pollFreq = 30` class field runs after BTSensor's constructor has
+  // applied gattConfig, silently replacing the user's value.
+  assert.equal(new UFrigo(null, {}, { pollFreq: 90 }).pollFreq, 90);
+  assert.equal(new UFrigo(null, {}, {}).pollFreq, 30);
+});
